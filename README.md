@@ -124,7 +124,7 @@ $ zotero-cli mark unread --filter "title:a nice paper"
 
 ## :computer: Local GPT
 
-This feature is based on [PrivateGPT](https://github.com/imartinez/privateGPT). It can be used to ingest local Zotero documents and ask questions based on a chosen GPT model.
+This feature allows to ask questions to your Zotero documents. Everything runs locally: documents are indexed and answers are generated with [llama.cpp](https://github.com/abetlen/llama-cpp-python). See the [documentation](https://zotero-cli.readthedocs.io/en/latest/gpt.html) for more details.
 
 - Install optional dependencies
 
@@ -132,28 +132,14 @@ This feature is based on [PrivateGPT](https://github.com/imartinez/privateGPT). 
 $ pip install zotero-cli-tool[gpt]
 ```
 
-- Install a model among the followings:
-
-  - `ggml-gpt4all-j-v1.3-groovy.bin` (default)
-  - `ggml-gpt4all-l13b-snoozy.bin`
-  - `ggml-mpt-7b-chat.bin`
-  - `ggml-v3-13b-hermes-q5_1.bin`
-  - `ggml-vicuna-7b-1.1-q4_2.bin`
-  - `ggml-vicuna-13b-1.1-q4_2.bin`
-  - `ggml-wizardLM-7B.q4_2.bin`
-  - `ggml-stable-vicuna-13B.q4_2.bin`
-  - `ggml-mpt-7b-base.bin`
-  - `ggml-nous-gpt4-vicuna-13b.bin`
-  - `ggml-mpt-7b-instruct.bin`
-  - `ggml-wizard-13b-uncensored.bin`
+- Install a model, either downloaded (by default: `Llama-3.2-3B-Instruct-Q4_K_M.gguf`, 2GB) or from any local GGUF file
 
 ```sh
-$ zotero-cli install
+$ zotero-cli install --download
+$ zotero-cli install path/to/model.gguf
 ```
 
-The latest installed model gets selected for the `ask` command (see hereafter).
-
-- Ingest your documents
+- Ingest your documents (only new and modified ones are processed the next times)
 
 ```sh
 $ zotero-cli ingest
@@ -162,11 +148,9 @@ $ zotero-cli ingest
 - Ask questions to your documents
 
 ```sh
-$ zotero-cli ask
-Using embedded DuckDB with persistence: data will be stored in: /home/morfal/.zotero/db
-Found model file.
-[...]
-Enter a query: 
+$ zotero-cli ask --show-source
+
+Enter a query (or "exit"): 
 
 ```
 

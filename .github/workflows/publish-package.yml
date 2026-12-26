@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-14]
+        os: [ubuntu-latest, macos-latest]
         python-version: ["3.10", "3.11", "3.12", "3.13"]
     steps:
     - uses: actions/checkout@v7
@@ -30,6 +30,7 @@ jobs:
       run: |
         python -m pip install --upgrade pip
         python -m pip install flake8 pytest
+        python -m pip install numpy pdfminer.six tqdm  # for testing the GPT feature, without its LLM backend
         pip install -r requirements.txt
         pip install .
     - name: Lint with flake8
@@ -43,6 +44,10 @@ jobs:
   deploy:
     # only publish from pushes to main, never from pull requests
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    # must match the environment of the trusted publisher that is configured on PyPI
+    environment:
+      name: pypi
+      url: https://pypi.org/p/zotero-cli-tool
     permissions:
       contents: read
       id-token: write  # for PyPI trusted publishing (OIDC)

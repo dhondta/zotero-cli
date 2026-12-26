@@ -2,12 +2,8 @@
 from tinyscript import *
 
 from .__info__ import __author__, __email__, __source__, __version__
+from . import gpt
 from .__init__ import *
-try:
-    from .gpt import *
-    __GPT = True
-except ImportError:
-    __GPT = False
 
 
 __copyright__ = ("A. D'Hondt", 2020)
@@ -78,14 +74,11 @@ def main():
     parser.add_argument("-r", "--reset", action="store_true", help="remove cached collections and items")
     # commands: count | export | list | plot | reset | show | view
     sparsers = parser.add_subparsers(dest="command", help="command to be executed")
-    kw1, kw2 = {}, {}
-    if __GPT:
-        kw1, kw2 = {'category': "main"}, {'category': "GPT"}
-        cask = sparsers.add_parser("ask", help="ask questions to your Zotero documents", category="GPT")
-        cask.add_argument("name", default=MODEL_DEFAULT_NAME, choices=MODELS, nargs="?", help="model name")
-        cask.add_argument("-c", "--show-content", action="store_true", help="show content from source documents")
-        cask.add_argument("-m", "--mute-stream", action="store_true", help="disable streaming StdOut callback for LLMs")
-        cask.add_argument("-s", "--show-source", action="store_true", help="show source documents")
+    cask = sparsers.add_parser("ask", help="ask questions to your Zotero documents", category="GPT")
+    cask.add_argument("name", nargs="?", help="name of an installed model", note="if not defined, the selected model")
+    cask.add_argument("-c", "--show-content", action="store_true", help="show the excerpts used from source documents")
+    cask.add_argument("-m", "--mute-stream", action="store_true", help="show the answer only once it is complete")
+    cask.add_argument("-s", "--show-source", action="store_true", help="show source documents")
     ccount = sparsers.add_parser("count", help="count items", category="read")
     _set_arg(ccount, "filter", "filter to be applied while counting")
     _set_arg(ccount, "query")
@@ -98,11 +91,13 @@ def main():
     cexpt.add_argument("--url-no-check", nargs="*", help="either a domain or a file with one domain per line for "
                                                          "skipping URL check")
     _set_args(cexpt, "filter", "limit", "query", "sort")
-    if __GPT:
-        cingest = sparsers.add_parser("ingest", help="ingest Zotero documents", category="GPT")
-        cinst = sparsers.add_parser("install", help="install a GPT model", category="GPT")
-        cinst.add_argument("name", default=MODEL_DEFAULT_NAME, choices=MODEL_NAMES, nargs="?", help="model name")
-        cinst.add_argument("-d", "--download", action="store_true", help="download the input model")
+    cingest = sparsers.add_parser("ingest", help="ingest Zotero documents", category="GPT")
+    cingest.add_argument("-d", "--data-dir", default=str(gpt.DATA_DIR), help="Zotero's data directory",
+                         note="the ingested documents are kept in sync with this directory")
+    cinst = sparsers.add_parser("install", help="install and select a GPT model", category="GPT")
+    cinst.add_argument("name", default=gpt.MODEL_DEFAULT_NAME, nargs="?", help="path to a GGUF file or model name",
+                       note="downloadable models:\n - {}".format("\n - ".join(gpt.MODELS)))
+    cinst.add_argument("-d", "--download", action="store_true", help="download the model if not available locally")
     clist = sparsers.add_parser("list", help="list distinct values for the given field", category="read")
     clist.add_argument("field", help="field whose distinct values are to be listed")
     _set_args(clist, "filter")
@@ -117,9 +112,8 @@ def main():
     _set_args(cplot, "filter", "query")
     creset = sparsers.add_parser("reset", help="reset cached collections and items", category="manage")
     creset.add_argument("-r", "--reset-items", action="store_true", help="reset items only")
-    if __GPT:
-        cselect = sparsers.add_parser("select", help="select a GPT model", category="GPT")
-        cselect.add_argument("name", default=MODEL_DEFAULT_NAME, choices=MODELS, nargs="?", help="model name")
+    cselect = sparsers.add_parser("select", help="select the GPT model to be used", category="GPT")
+    cselect.add_argument("name", help="name of an installed model")
     cshow = sparsers.add_parser("show", help="show a list of items", category="read")
     cshow.add_argument("fields", nargs="*", help="field to be shown")
     _set_args(cshow, "filter", "limit", "query", "sort")
@@ -131,6 +125,14 @@ def main():
     initialize(noargs_action="usage")
     args.logger = logger
     args.api_id, args.api_key = args.id, args.key
+    # GPT commands work on the local storage of Zotero ; they need neither the credentials nor the cached library
+    if args.command in gpt.COMMANDS:
+        try:
+            getattr(gpt, args.command)(**vars(args))
+        except gpt.GPTError as e:
+            logger.critical(e)
+            sys.exit(1)
+        return
     if getattr(args, "query", None):
         if hasattr(args, "fields") and args.fields == ["-"]:
             args.fields = QUERIES[args.query].get('fields', ["title"])
@@ -155,7 +157,7 @@ def main():
         if args.command == "export":
             args.url_no_check = l = _domains(args.url_no_check)
             args.check_url |= len(l) > 0
-        getattr(ZoteroCLI(**vars(args)), args.command, globals().get(args.command))(**vars(args))
+        getattr(ZoteroCLI(**vars(args)), args.command)(**vars(args))
 
 
 if __name__ == "__main__":

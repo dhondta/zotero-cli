@@ -22,6 +22,7 @@ $ git clone https://github.com/dhondta/zotero-cli
 $ cd zotero-cli
 $ pip install -e .
 $ pip install flake8 pytest
+$ pip install numpy pdfminer.six tqdm  # for testing the GPT feature, its LLM backend is not needed
 $ flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics
 $ pytest
 ```
