@@ -94,7 +94,7 @@ While filtering some particular fields, it is desirable to use operators to cove
 - Floats: `rank`
 
         :::sh
-        $ zotero-cli show title -f "rank:>=1.5" -f "rank:<2.5"
+        $ zotero-cli show title -f "rank:>=0.5" -f "rank:<0.8"
 
 - Dates: `date`, `dateAdded`, `dateModified`
 

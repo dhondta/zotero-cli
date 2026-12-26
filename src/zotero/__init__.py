@@ -8,7 +8,8 @@ import operator
 import requests
 import xlsxwriter
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime
+from datetime import datetime, timezone
+from getpass import getpass
 from pyzotero import zotero, zotero_errors
 from tinyscript import *
 from tinyscript.helpers.text import _indent
@@ -94,6 +95,7 @@ URL_CHECK_HEADERS = {
     'Upgrade-Insecure-Requests': "1",
     'User-Agent': "Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:138.0) Gecko/20100101 Firefox/138.0",
 }
+URL_CHECK_TIMEOUT = 10  # seconds
 URL_NO_CHECK = (
     "apponic.com",
     "arxiv.org",
@@ -131,11 +133,12 @@ def _check_url(url, nocheck=URL_NO_CHECK):
     try:
         scheme, domain = url.split(":", 1)
     except ValueError:
-        scheme, domain = "http", url
+        scheme, domain, url = "http", url, f"http://{url}"
     domain = domain.lstrip("/").split("/")[0].split("@")[-1].split(":")[0]
-    if scheme not in ["http", "https"] or ts.is_iterable(nocheck) and any(domain.endswith(d) for d in nocheck):
+    if scheme not in ["http", "https"] or ts.is_iterable(nocheck) and any(f".{domain}".endswith(f".{d}") for d in nocheck):
         return
-    response = requests.get(url, headers=URL_CHECK_HEADERS, allow_redirects=True, stream=True)
+    response = requests.get(url, headers=URL_CHECK_HEADERS, allow_redirects=True, stream=True,
+                            timeout=URL_CHECK_TIMEOUT)
     code, html = response.status_code, response.text
     response.close()
     if code >= 400:
@@ -161,19 +164,30 @@ def _lower_title(title):
     return re.sub(r"^([A-Z][a-z]+(?:[-_][A-Z]?[a-z]+)*)", lambda p: g(p)[0] + g(p)[1:].lower(), title)
 
 
+def _to_number(value):
+    """ Convert to a number ; NaN makes any comparison false for values that are not numbers (e.g. "" or "QA76"). """
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return float("nan")
+
+
 class ZoteroCLI:
+    logger = logging.getLogger("zotero-cli")  # class-level, as static methods also log ; overridden at instantiation
+    _bad_dates = set()
+    
     def __init__(self, api_id=None, api_id_type="user", api_key=None, creds_file=None, group=False, logger=None,
                  reset=False, stop=False, **kw):
-        self.logger = logger
+        logger = ZoteroCLI.logger = logger or ZoteroCLI.logger
         api_id_type = ["user", "group"][group or GROUP_FILE.exists()]
-        # create the default credentials file the first time that the API identifier and secret are input
-        if api_id is not None and api_key is not None:
-            if not creds_file.exists():
+        # save the API identifier and secret when they are input, replacing the credentials saved previously (if any)
+        if api_id is not None or api_key is not None:
+            if api_id is None and creds_file.id == "":
+                raise ValueError("An API key was given but no API identifier")
+            if api_id is not None:
                 creds_file.id = api_id
-                creds_file.secret = api_key
-                creds_file.save()
-            else:
-                logger.debug(f"Credentials file '{creds_file}' already exists")
+            creds_file.secret = getpass("API key: ") if api_key is None else api_key
+            creds_file.save()
         if creds_file.id == "" and creds_file.secret == "":
             creds_file.load()
         if creds_file.id == "" and creds_file.secret == "":
@@ -183,10 +197,11 @@ class ZoteroCLI:
         cache_dir = self.__cdir = CACHE_PATH.joinpath(creds_file.id)
         cache_dir.mkdir(exist_ok=True)
         if reset:
-            self.reset()
+            self.reset(kw.get('reset_items', False))
         if stop:
             return
         # load data into attributes of this instance
+        children = None
         for k in CACHE_FILES:
             if k == "marks":
                 continue
@@ -207,26 +222,27 @@ class ZoteroCLI:
                 logger.debug(f"Getting {k} from zotero.org...")
                 if k == "collections":
                     try:
-                        self.collections = list(self.__zot.collections())
+                        self.collections = list(self.__zot.everything(self.__zot.collections()))
                     except zotero_errors.ResourceNotFoundError:
                         logger.error(f"Nothing found for ID {creds_file.id}")
                         logger.warning("Beware to use the --group option if this is the ID of a group")
                         return
                 elif k == "items":
                     self.items = list(self.__zot.everything(self.__zot.top()))
+                elif k == "annotations":
+                    # annotations are children of attachments, not of top-level items ; so, get them all at once
+                    self.annotations = list(self.__zot.everything(self.__zot.items(itemType="annotation")))
                 elif k in OBJECTS:
-                    for attr in OBJECTS:
-                        if not hasattr(self, attr):
-                            setattr(self, attr, [])
-                    for i in self.items[:]:
-                        if i['meta'].get('numChildren', 0) > 0:
-                            for c in self.__zot.children(i['key']):
-                                t = c['data']['itemType']
-                                tpl = f"{t}s"
-                                if tpl in OBJECTS:
-                                    getattr(self, tpl).append(c)
-                                else:
-                                    raise ValueError(f"Unknown item type '{t}'")
+                    # download children only once, then dispatch them per type
+                    if children is None:
+                        children = []
+                        for i in self.items:
+                            if i['meta'].get('numChildren', 0) > 0:
+                                children.extend(self.__zot.everything(self.__zot.children(i['key'])))
+                        for c in children:
+                            if f"{c['data']['itemType']}s" not in OBJECTS:
+                                raise ValueError(f"Unknown item type '{c['data']['itemType']}'")
+                    setattr(self, k, [c for c in children if f"{c['data']['itemType']}s" == k])
                 with cached_file.open('w') as f:
                     logger.debug(f"Saving {k} to cache '{cached_file}'...")
                     json.dump(getattr(self, k), f)
@@ -270,6 +286,10 @@ class ZoteroCLI:
             if f not in self._valid_fields:
                 self._valid_fields.append(f)
     
+    def _collection_names(self, item):
+        """ Get the names of the collections holding the given item. """
+        return [self.__objects[k]['data']['name'] for k in item['data'].get('collections', []) if k in self.__objects]
+    
     def _expand_limit(self, limit, sort=None, desc=False, age=True):
         """ Expand the 'limit' parameter according to the following format: (([order])[field]:)[limit]
              - order: "<" for increasing, ">" for decreasing
@@ -299,10 +319,10 @@ class ZoteroCLI:
     def _filter(self, fields=None, filters=None, force=False):
         """ Apply one or more filters to the items. """
         # validate and make filters
-        _filters, raised = {}, False
+        _filters, filters = {}, filters or []
         if len(filters):
             self.logger.debug(f"Filtering entries ({filters})...")
-        for f in filters or []:
+        for f in filters:
             try:
                 field, regex = list(map(lambda x: x.strip(), f.split(":", 1)))
             except ValueError as e:
@@ -319,17 +339,22 @@ class ZoteroCLI:
                 op, v = m.group(1), m.group(2).strip()
                 if op == "":
                     op = "=="
-                filt = (not_, OPERATORS[op], lambda i, f: i['data'][f], int(v))
-            elif field.startswith("date"):
+                filt = (not_, OPERATORS[op], lambda i, f: _to_number(i['data'].get(f)), int(v))
+            # NB: a date filter with no comparison operator (e.g. "date:2020") is handled as a normal regex
+            elif field.startswith("date") and (regex in ["-", "<empty>"] or regex[0] in "<>="):
                 if regex in ["-", "<empty>"]:
                     op, v = "==", ""
                 else:
                     m = re.match(r"^(<|>|<=|>=|==)([^=]*)$", regex)
+                    if m is None:
+                        raise ValueError(f"Bad date filter '{f}' ; format: [field]:[<|>|<=|>=|==][date]")
                     op, v = m.group(1), m.group(2).strip()
-                filt = (not_, OPERATORS[op], lambda i, f: ZoteroCLI.date(i['data'][f], i), ZoteroCLI.date(v))
+                filt = (not_, OPERATORS[op], lambda i, f: ZoteroCLI.date(i['data'].get(f) or "", i), ZoteroCLI.date(v))
             elif field == "rank":
-                m = re.match(r"^(<|>|<=|>=|==)(\d+|\d*\.\d+)$", regex)
-                op, v = m.group(1), m.group(2).strip()
+                m = re.match(r"^(|<|>|<=|>=|==)(\d+|\d*\.\d+)$", regex)
+                if m is None:
+                    raise ValueError(f"Bad rank filter '{f}' ; format: rank:[<|>|<=|>=|==][number]")
+                op, v = m.group(1) or "==", m.group(2)
                 filt = (not_, OPERATORS[op], lambda i, f: self.ranks.get(i['key'], 0), float(v))
             # filter format: (negate, lambda, lambda's second arg)
             elif field == "tags":
@@ -337,13 +362,12 @@ class ZoteroCLI:
                     self.logger.warning(f"Got tag '{regex}' ; should be one of:\n- " + \
                                          "\n- ".join(sorted(self._valid_tags, key=ZoteroCLI.sort)))
                     raise ValueError(f"Tag '{regex}' does not exist")
-                filt = (not_, lambda i, r: r in ["-", "<empty>"] and i['data']['tags'] in ["", []] or \
-                                        r in (i['data']['tags'].split(";") if ts.is_str(i['data']['tags']) else \
-                                              [x['tag'] for x in i['data']['tags']]), regex)
+                filt = (not_, lambda i, r: r in ["-", "<empty>"] and i['data'].get('tags', "") in ["", []] or \
+                                        r in self._format_value(i['data'].get('tags', ""), "tags").split(";"), regex)
             # filter format: (negate, lambda) ; lambda's second arg is the field name 
             elif regex in ["-", "<empty>"]:
                 filt = (not_, lambda i, f: i['data'].get(f) == 1900) if field == "year" else \
-                       (not_, lambda i, f: i['data'].get(f) == "")
+                       (not_, lambda i, f: i['data'].get(f) in ["", []])
             else:
                 filt = (not_, re.compile(regex, re.I), lambda i, f: i['data'].get(f) or "")
             _filters.setdefault(field, [])
@@ -352,14 +376,29 @@ class ZoteroCLI:
         self.logger.debug(f"Validating fields...")
         afields = (fields or []) + list(_filters.keys())
         for f in afields:
-            if f not in self._valid_fields and regex != "-":
+            if f not in self._valid_fields:
                 self.logger.warning(f"Got field name '{f}' ; should be one of:\n- " + \
                                      "\n- ".join(sorted(self._valid_fields, key=ZoteroCLI.sort)))
                 raise ValueError(f"Bad field name '{f}'")
+        # this tells if an item passes a single filter
+        def _passes(item, field, tfilter):
+            if isinstance(tfilter[1], re.Pattern):
+                b = tfilter[1].search(self._format_value(tfilter[2](item, field), field))
+            elif ts.is_lambda(tfilter[1]) and len(tfilter) == 2:
+                b = tfilter[1](item, field)
+            elif ts.is_lambda(tfilter[1]) and len(tfilter) == 3:
+                b = tfilter[1](item, tfilter[2])
+            elif len(tfilter) == 4:
+                b = tfilter[1](tfilter[2](item, field), tfilter[3])
+            else:
+                raise ValueError("Unsupported filter")
+            return bool(b) != tfilter[0]
         # now enrich items and yield them, applying the filters and only selecting the given fields
         self.logger.debug(f"Yielding {len(self.items)} items...")
+        # computed fields depend on the selected fields and, for citations and references, on the collections filters
+        context = (frozenset(afields), tuple(f for f in filters if re.match(r"~?collections\s*:", f.strip())))
         for i in self.items:
-            if (tmp_i := _ITEMS_CACHE.get(i['key'])) is None:
+            if (tmp_i := _ITEMS_CACHE.get((i['key'], context))) is None:
                 # create a temporary item with computed fields (e.g. citations)
                 tmp_i = {k: v for k, v in i.items() if k != 'data'}
                 tmp_i['data'] = d = {k: self._format_value(v, k) for k, v in i['data'].items() if k in afields}
@@ -379,66 +418,61 @@ class ZoteroCLI:
                                 pass
                         else:
                             d[field] = self._format_value(value, field)
-                # compute non-existing fields if required
+                # compute non-existing fields if required ; NB: standalone attachments and notes have no creators
+                creators = i['data'].get('creators', [])
                 if "abstractShortNote" in afields:
-                    asn = re.split(r"\.(\s|$)", i['data']['abstractNote'])[0]
+                    asn = re.split(r"\.(\s|$)", i['data'].get('abstractNote', ""))[0]
                     d['abstractShortNote'] = re.sub(r"\r?\n", "", asn.strip()) + "."
                 if "attachments" in afields:
-                    d['attachments'] = [x['data']['title'] for x in self.attachments \
+                    d['attachments'] = [x['data'].get('title', "") for x in self.attachments \
                                         if x['data']['parentItem'] == i['key']]
                 if "authors" in afields:
-                    d['authors'] = [c for c in i['data']['creators'] if c['creatorType'] in ["author", "presenter"]]
+                    d['authors'] = [c for c in creators if c['creatorType'] in ["author", "presenter"]]
                 if "citations" in afields or "references" in afields:
                     c, r = 0, 0
-                    try:
-                        links = i['data']['relations']['dc:relation']
-                        for link in (links if isinstance(links, (list, set, tuple)) else [links]):
-                            try:
-                                k = self.__objects[link.split("/")[-1]]
-                            except KeyError:
+                    for link in ZoteroCLI.links(i):
+                        try:
+                            k = self.__objects[link]
+                        except KeyError:
+                            continue
+                        if "collections" in _filters.keys():
+                            linked = {'data': {'collections': self._collection_names(k)}}
+                            if not all(_passes(linked, "collections", tf) for tf in _filters['collections']):
                                 continue
-                            if "collections" in _filters.keys():
-                                gb = True
-                                for n, regex, _ in _filters['collections']:
-                                    b = regex.search(", ".join(self.__objects[x]['data']['name'] for x in \
-                                                               k['data']['collections']))
-                                    gb = gb and [b, not b][n]
-                                if not gb:
-                                    continue
-                            if ZoteroCLI.date(k['data']['date'], k) > ZoteroCLI.date(i['data']['date'], i):
-                                c += 1
-                            else:
-                                r += 1
-                    except KeyError:
-                        pass
+                        if ZoteroCLI.date(k['data'].get('date', ""), k) > ZoteroCLI.date(i['data'].get('date', ""), i):
+                            c += 1
+                        else:
+                            r += 1
                     d['citations'] = c
                     d['references'] = r
                 if "collections" in afields:
-                    d['collections'] = [self.__objects[k]['data']['name'] for k in i['data']['collections']]
+                    d['collections'] = self._collection_names(i)
                 if "editors" in afields:
-                    d['editors'] = [c for c in i['data']['creators'] if c['creatorType'] == "editor"]
+                    d['editors'] = [c for c in creators if c['creatorType'] == "editor"]
                 if "firstAuthor" in afields:
-                    a = [c for c in i['data']['creators'] if c['creatorType'] in ["author", "presenter"]]
+                    a = [c for c in creators if c['creatorType'] in ["author", "presenter"]]
                     d['firstAuthor'] = a[0] if len(a) > 0 else ""
                 if "numAttachments" in afields:
                     d['numAttachments'] = len([x for x in self.attachments if x['data']['parentItem'] == i['key']])
                 if "numAuthors" in afields:
-                    d['numAuthors'] = len([x for x in i['data']['creators'] \
-                                           if x['creatorType'] in ["author", "presenter"]])
+                    d['numAuthors'] = len([x for x in creators if x['creatorType'] in ["author", "presenter"]])
                 if "numCreators" in afields:
-                    d['numCreators'] = len([x for x in i['data']['creators']])
+                    d['numCreators'] = len(creators)
                 if "numEditors" in afields:
-                    d['numEditors'] = len([x for x in i['data']['creators'] if x['creatorType'] == "editor"])
+                    d['numEditors'] = len([x for x in creators if x['creatorType'] == "editor"])
                 if "numNotes" in afields:
                     d['numNotes'] = len([x for x in self.notes if x['data']['parentItem'] == i['key']])
                 if "numAnnotations" in afields:
-                    d['numAnnotations'] = len([x for x in self.annotations if x['data']['parentItem'] == i['key']])
+                    # an annotation's parent is an attachment, either a child of this item or this item itself
+                    parents = {x['key'] for x in self.attachments if x['data'].get('parentItem') == i['key']} | {i['key']}
+                    d['numAnnotations'] = len([x for x in self.annotations if x['data'].get('parentItem') in parents])
                 if "numPages" in afields:
                     p = i['data'].get('numPages', i['data'].get('pages')) or "0"
                     m = re.match(r"(\d+)(?:\s*[\-–]+\s*(\d+))?$", p)
                     if m:
                         s, e = m.groups()
-                        d['numPages'] = abs(int(s) - int(e or 0)) or -1
+                        # page ranges are inclusive, e.g. "1-10" is 10 pages
+                        d['numPages'] = int(s) or -1 if e is None else abs(int(e) - int(s)) + 1
                     else:
                         self.logger.warning(f"Bad pages value '{p}'")
                         d['numPages'] = -1
@@ -462,24 +496,14 @@ class ZoteroCLI:
             pass_item = False
             for field, tfilters in _filters.items():
                 for tfilter in tfilters:
-                    if isinstance(tfilter[1], re.Pattern):
-                        b = tfilter[1].search(self._format_value(tfilter[2](tmp_i, field), field))
-                    elif ts.is_lambda(tfilter[1]) and len(tfilter) == 2:
-                        b = tfilter[1](tmp_i, field)
-                    elif ts.is_lambda(tfilter[1]) and len(tfilter) == 3:
-                        b = tfilter[1](tmp_i, tfilter[2])
-                    elif len(tfilter) == 4:
-                        b = tfilter[1](tfilter[2](tmp_i, field), tfilter[3])
-                    else:
-                        raise ValueError("Unsupported filter")
-                    if [not b, b][tfilter[0]]:
+                    if not _passes(tmp_i, field, tfilter):
                         pass_item = True
                         break
                 if pass_item:
                     break
             if not pass_item and (not tmp_i['key'] in self.marks.get('ignore', []) or force):
                 yield tmp_i
-            _ITEMS_CACHE[i['key']] = tmp_i
+            _ITEMS_CACHE[(i['key'], context)] = tmp_i
     
     def _format_value(self, value, field=""):
         """ Ensure the given value is a string. """
@@ -526,7 +550,7 @@ class ZoteroCLI:
             ffields.append(sort)
         if "rank" in fields or lfield == "rank" or sort == "rank" or \
            "rank" in [f.split(":")[0].lstrip("~") for f in filters or []]:
-            for f in ["rank", "title", "citations", "references", "year", "zscc"]:
+            for f in ["rank", "title", "date", "citations", "references", "year", "zscc"]:
                 if f not in ffields:
                     ffields.append(f)
         if lfield not in ffields:
@@ -541,12 +565,13 @@ class ZoteroCLI:
         # compute ranks similarly to the Page Rank algorithm, if relevant
         if "rank" in ffields:
             # compute the parameters of the damping factor's function 'df_func'
-            dt = set(ZoteroCLI.date(i['data']['date']).timestamp() for i in items.values()) - \
-                 {ZoteroCLI.date("").timestamp()}
-            dt_min, dt_max = min(dt), max(dt)          # min/max years are computed to take item's age into account
+            dates = {k: ZoteroCLI.date(i['data'].get('date', ""), i) for k, i in items.items()}
+            dt = set(d.timestamp() for d in dates.values()) - {ZoteroCLI.date("").timestamp()}
+            dt_min, dt_max = min(dt, default=0), max(dt, default=0)
+            # min/max years are computed to take item's age into account
             dt_min -= max(1, (dt_max - dt_min) // 10)  # we shift y_min by 10% to the left not to get a null damping
             ddt = float(dt_max - dt_min)               #  factor for items with minimum year
-            df_func = lambda dt: (float(ZoteroCLI.date(dt).timestamp()-dt_min)/ddt)**order
+            df_func = lambda k: (float(dates[k].timestamp()-dt_min)/ddt)**order
             self.logger.debug("Computing ranks...")
             # principle: items with a valid date get a weight, others (with year==1900) do not
             self.ranks = {k: 1./len(items) if i['data']['year'] > 1900 else 0. for k, i in items.items()}
@@ -556,18 +581,15 @@ class ZoteroCLI:
                 for k1 in self.ranks.keys():
                     if items[k1]['data']['year'] == 1900:
                         continue
-                    k1_d = self.__objects[k1]['data']
-                    links = k1_d['relations'].get('dc:relation', [])
+                    links = ZoteroCLI.links(self.__objects[k1])
                     # now compute the iterated rank
-                    self.ranks[k1] = float(len([None for l in links if l.split("/")[-1] in items.keys()]) > 0)
-                    for link in links:
-                        if (k2_d := items.get(k2 := link.split("/")[-1], {}).get('data')) and \
-                           ZoteroCLI.date(k1_d['date'], k1_d) <= ZoteroCLI.date(k2_d['date'], k2_d) and \
-                           (r := k2_d['references']) > 0:
+                    self.ranks[k1] = float(any(k2 in items for k2 in links))
+                    for k2 in links:
+                        if k2 in items and dates[k1] <= dates[k2] and (r := items[k2]['data']['references']) > 0:
                             contrib = self.ranks.get(k2, 0.) / r
                             # consider the age-based damping factor on a per-item basis
                             if age:
-                                contrib *= df_func(k2_d['date'])
+                                contrib *= df_func(k2)
                             self.ranks[k1] += contrib
                 # check for convergence
                 if tuple(self.ranks.values()) == prev:
@@ -576,20 +598,20 @@ class ZoteroCLI:
                 prev = tuple(self.ranks.values())
             # apply the damping factor at the very end
             if age:
-                self.ranks = {k: df_func(items[k]['data']['date']) * v for k, v in self.ranks.items()}
+                self.ranks = {k: df_func(k) * v if v else 0. for k, v in self.ranks.items()}
             # finally, we normalize ranks
             max_rank = max(self.ranks.values())
             self.ranks = {k: v / max_rank if max_rank else 0. for k, v in self.ranks.items()}
             for k, r in sorted(self.ranks.items(), key=lambda x: -x[1]):
                 k_d = items[k]['data']
-                self.logger.debug(f"{r:.05f} - {k_d['title']} ({k_d['date']})")
+                self.logger.debug(f"{r:.05f} - {k_d.get('title')} ({k_d.get('date')})")
             # reapply filters, including for fields that were just computed
             items = {i['key']: i for i in self._filter(ffields, filters, force)}
             for k, i in items.items():
                 i['data']['rank'] = self.ranks.get(k)
             if len(items) == 0:
-                self.logger.info("No data")
-                return
+                self.logger.warning("No data")
+                return [], []
         # exclude irrelevant items from the list of items
         if not force:
             for k, i in {k: v for k, v in items.items()}.items():
@@ -598,7 +620,7 @@ class ZoteroCLI:
         # apply the limit on the selected items
         if limit is not None:
             select_items = list(items.values()) if lfield is None else \
-                           sorted(items.values(), key=lambda i: ZoteroCLI.sort(i['data'][lfield], lfield))
+                           sorted(items.values(), key=lambda i: ZoteroCLI.sort(i['data'].get(lfield, "-"), lfield))
             if lfdesc:
                 select_items = select_items[::-1]
             self.logger.debug(f"Limiting to {limit} items (sorted based on {lfield or sort} in "
@@ -612,7 +634,7 @@ class ZoteroCLI:
         self.logger.debug(f"Sorting items based on {sort}...")
         for i in sorted(items.values(), key=lambda i: ZoteroCLI.sort(i['data'].get(sort, "-"), sort)):
             row = [self._format_value(i['data'].get(f), f) if i['data'].get(f) else "-" for f in fields]
-            if len(row) > 1 and all(x in ".-" for x in row[1:]):  # row[0] is the item's key ; shall never be "." or "-"
+            if len(row) > 1 and all(x in ["", ".", "-"] for x in row):
                 continue
             data.append(row)
         if desc:
@@ -663,12 +685,13 @@ class ZoteroCLI:
         if "{stars}" in (line_format or "") and "rank" not in fields:
             fields.append("rank")
         headers, data = self._items(fields, filters, sort, desc, limit)
+        if len(data) == 0:
+            return
         if output_format == "xlsx":
-            c, r = string.ascii_uppercase[len(headers)-1], len(data) + 1
             self.logger.debug("Creating Excel file...")
             wb = xlsxwriter.Workbook("export.xlsx")
             ws = wb.add_worksheet()
-            ws.add_table(f"A1:{c}{r}", {
+            ws.add_table(0, 0, len(data), len(headers) - 1, {
                 'autofilter': 1,
                 'columns': [{'header': h} for h in headers],
                 'data': data,
@@ -677,7 +700,7 @@ class ZoteroCLI:
             cc = wb.add_format()
             cc.set_align("center")
             for i, h in enumerate(headers):
-                ws.write(f"{string.ascii_uppercase[i]}1", h, cc)
+                ws.write(0, i, h, cc)
             # fix widths
             max_w = []
             wtxt = [False] * len(headers)
@@ -686,14 +709,14 @@ class ZoteroCLI:
                 w = min(m, 80)
                 wtxt[i] = wtxt[i] or m > 80
                 max_w.append(w)
-                ws.set_column("{0}:{0}".format(string.ascii_uppercase[i]), w)
+                ws.set_column(i, i, w)
             # wrap text where needed and fix heights
             tw = wb.add_format()
             tw.set_text_wrap()
             for j, row in enumerate(data):
                 for i, v in enumerate(row):
                     if wtxt[i]:
-                        ws.write(string.ascii_uppercase[i] + str(j+2), v, tw)
+                        ws.write(j + 1, i, v, tw)
             wb.close()
             return
         elif output_format in ["csv", "json", "xml", "yaml"] or line_format is None:
@@ -710,7 +733,7 @@ class ZoteroCLI:
                 url_check_executor, results = ThreadPoolExecutor(max_workers=10), {}
             for row in data:
                 d = {k.lower(): v for k, v in zip(headers, row)}
-                if check_url and d['url'] not in ["", "-"]:
+                if check_url and d.get('url', "-") not in ["", "-"]:
                     results[url_check_executor.submit(_check_url, d['url'], url_no_check or URL_NO_CHECK)] = d['url']
                 if "Title" in headers and "Url" in headers:
                     d['lower_title'] = t = _lower_title(d['title'])
@@ -737,10 +760,12 @@ class ZoteroCLI:
                         if r.result() is None:
                             continue
                         self.logger.warning(f"Broken link: {url}")
+                    except requests.exceptions.SSLError:  # subclass of ConnectionError ; must be caught first
+                        self.logger.error(f"Broken link: {url} (SSL certificate check failure)")
                     except requests.exceptions.ConnectionError:
                         continue
-                    except requests.exceptions.SSLError:
-                        self.logger.error(f"Broken link: {url} (SSL certificate check failure))")
+                    except requests.exceptions.RequestException as e:
+                        self.logger.warning(f"Could not check link: {url} ({type(e).__name__})")
                 url_check_executor.shutdown()
             r = Report(List(*lines))
         r.filename = "export"
@@ -778,18 +803,18 @@ class ZoteroCLI:
         self._marks(marker, filters, sort, desc, limit)
     
     @ts.try_or_die(exc=ValueError, trace=False)
-    def plot(self, name, filters=None, **kw):
+    def plot(self, chart, filters=None, **kw):
         """ Plot a chart given its slug. """
-        if name == "software-in-time":
+        if chart == "software-in-time":
             data = {}
-            for i in self._filter(["title", "date"], ["itemType:computerProgram"] + filters):
+            for i in self._filter(["title", "date"], ["itemType:computer program"] + (filters or [])):
                 y = ZoteroCLI.date(i['data']['date'], i).year
                 data.setdefault(y, [])
                 data[y].append(i['data']['title'])
             for y, t in sorted(data.items(), key=lambda x: x[0]):
                 print([f"{y}:", "####:"][y == 1900], ", ".join(t))
         else:
-            self.logger.debug(f"Got chart name '{name}' ; should be one of:\n- " + "\n- ".join(sorted(CHARTS)))
+            self.logger.debug(f"Got chart name '{chart}' ; should be one of:\n- " + "\n- ".join(sorted(CHARTS)))
             self.logger.error("Bad chart")
             raise ValueError
     
@@ -801,12 +826,15 @@ class ZoteroCLI:
         if not output_key:
             fields = ["key"] + fields
         headers, data = self._items(fields, filters, sort, desc, limit)
+        if not output_key:
+            # do not show items for which all the selected fields are empty
+            data = [row for row in data if any(x not in ["", ".", "-"] for x in row[1:])]
         keys, data = [row[fields.index("key")] for row in data], [row[int(not output_key):] for row in data]
         if not output_key:
             headers = headers[1:]
         if len(headers) > 0:
             table = ts.BorderlessTable([headers] + data)
-            t_idx = headers.index("Title")
+            t_idx = headers.index("Title") if "Title" in headers else -1
             for key, row in zip(keys, table.table_data[2:]):
                 if t_idx > 0:
                     row[t_idx] = "\n".join(ts.txt2italic(l) if len(l) > 0 else "" for l in row[t_idx].split("\n"))
@@ -825,6 +853,8 @@ class ZoteroCLI:
     def view(self, name, value, fields=None, **kw):
         """ View a single item given a field and its value. """
         headers, data = self._items(fields, [f"{name}:{value}"])
+        if len(data) == 0:
+            return
         for h, d in zip(headers, data[0]):
             hb = ts.txt2bold(h)
             if h == "Title":
@@ -856,18 +886,28 @@ class ZoteroCLI:
             return datetime.strptime("1900-01-01", "%Y-%m-%d")
         dt = ts.dateparse(date_str)
         if dt:
-            return dt
+            # Zotero's timestamps (e.g. dateAdded) are timezone-aware ; make them comparable with the other dates
+            return dt if dt.tzinfo is None else dt.astimezone(timezone.utc).replace(tzinfo=None)
         msg = f"Bad datetime format: {date_str}"
         if data:
-            msg += f" for item titled '{ZoteroCLI.title(data)}'"
+            msg += f" ({data})" if ts.is_str(data) else f" for item titled '{ZoteroCLI.title(data)}'"
         msg += ". Using default date 1900-01-01."
-        self.logger.warning(msg)
+        if date_str not in ZoteroCLI._bad_dates:  # warn only once, as the same date can be parsed many times
+            ZoteroCLI._bad_dates.add(date_str)
+            ZoteroCLI.logger.warning(msg)
         return datetime.strptime("1900-01-01", "%Y-%m-%d")
     
     @staticmethod
     def header(field):
         h = FIELD_ALIASES.get(field, re.sub(r"^num([A-Z].*)$", r"#\1", field))
         return h[0].upper() + h[1:]
+    
+    @staticmethod
+    def links(item):
+        """ Get the keys of the items related to the given one. """
+        # 'dc:relation' is a string when there is a single relation, otherwise a list
+        links = (item['data'].get('relations') or {}).get('dc:relation', [])
+        return [l.split("/")[-1] for l in ([links] if ts.is_str(links) else links)]
     
     @staticmethod
     def sort(value, field=None):
@@ -878,7 +918,7 @@ class ZoteroCLI:
             try:
                 return float(-1 if value in ["", "-", None] else value)
             except:
-                self.logger.warning(f"Bad value '{value}' for field {field}")
+                ZoteroCLI.logger.warning(f"Bad value '{value}' for field {field}")
                 return -1
         elif field == "title":
             s = str(value).lower()

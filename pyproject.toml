@@ -11,6 +11,10 @@ where = ["src"]
 [tool.setuptools.package-data]
 "*" = ["*.txt"]
 
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+
 [project]
 name = "zotero-cli-tool"
 authors = [

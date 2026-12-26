@@ -20,10 +20,10 @@ It works by downloading the whole list of items to perform computations locally.
 sort references to help selecting the most relevant ones.
 """
 __examples__  = [
-    "count -f \"collections:biblio\" -f \"rank:>1.0\"",
+    "count -f \"collections:biblio\" -f \"rank:>0.5\"",
     "export title date url itemType -f \"collections:doc\" -s \"title\" -l \"{emoji} {link_lower}\" -o md --check-url",
     "export year title itemType numAuthors numPages zscc references what results comments -f \"collections:biblio\" " \
-        "-s date -l \">rank:50\"",
+        "-s date --limit \">rank:50\"",
     "list attachments",
     "list collections",
     "list citations --desc -f \"citations:>10\"",
@@ -130,10 +130,11 @@ def main():
     cview.add_argument("fields", nargs="+", help="field to be shown")
     initialize(noargs_action="usage")
     args.logger = logger
+    args.api_id, args.api_key = args.id, args.key
     if getattr(args, "query", None):
         if hasattr(args, "fields") and args.fields == ["-"]:
             args.fields = QUERIES[args.query].get('fields', ["title"])
-        args.filter.extend(QUERIES[args.query].get('filter', []))
+        args.filters.extend(QUERIES[args.query].get('filter', []))
         if getattr(args, "limit", None) is None:
             args.limit = QUERIES[args.query].get('limit')
         if getattr(args, "sort", None) is None:
