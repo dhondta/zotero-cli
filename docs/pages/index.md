@@ -10,6 +10,8 @@ This Tinyscript tool aims to manipulate Zotero references, relying on [`pyzotero
 - Export items to an Excel file, given a set of fields
 - Mark items as read/unread
 - Get the most relevant items (based on a PageRank-like algorithm)
+- Do all of this from a [text user interface](tui.md)
+- [Ask questions to your documents](llm.md) with a local model, Claude, ChatGPT or Gemini
 
 Quick example:
 

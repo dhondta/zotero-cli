@@ -1,6 +1,6 @@
 <p align="center"><img src="https://github.com/dhondta/zotero-cli/raw/main/docs/pages/img/logo.png"></p>
 <h1 align="center">Zotero CLI <a href="https://twitter.com/intent/tweet?text=Zotero%20CLI%20-%20A%20Tinyscript%20tool%20for%20sorting,%20ranking%20and%20exporting%20Zotero%20references%20based%20on%20pyzotero.%0D%0Ahttps%3a%2f%2fgithub%2ecom%2fdhondta%2fzotero-cli%0D%0A&hashtags=python,zotero,cli,pyzotero,pagerank"><img src="https://img.shields.io/badge/Tweet--lightgrey?logo=twitter&style=social" alt="Tweet" height="20"/></a></h1>
-<h3 align="center">Sort and rank your Zotero references easy from your CLI.<br>Ask questions to your Zotero documents with GPT locally.</h3>
+<h3 align="center">Sort and rank your Zotero references easy from your CLI.<br>Ask questions to your Zotero documents with a local model, Claude, ChatGPT or Gemini.</h3>
 
 [![PyPi](https://img.shields.io/pypi/v/zotero-cli-tool.svg)](https://pypi.python.org/pypi/zotero-cli-tool/)
 ![Platform](https://img.shields.io/badge/platform-linux-yellow.svg)
@@ -122,21 +122,39 @@ $ zotero-cli mark unread --filter "title:a nice paper"
 > - `ignore` / `unignore`: this allows to completely ignore an item, including in the ranking algorithm
 
 
-## :computer: Local GPT
+## :desktop_computer: Text User Interface
 
-This feature allows to ask questions to your Zotero documents. Everything runs locally: documents are indexed and answers are generated with [llama.cpp](https://github.com/abetlen/llama-cpp-python). See the [documentation](https://zotero-cli.readthedocs.io/en/latest/gpt.html) for more details.
+Browse, filter, mark and export your library, and ask questions to your documents, from a single screen. See the [documentation](https://zotero-cli.readthedocs.io/en/latest/tui.html) for more details.
+
+```sh
+$ pip install zotero-cli-tool[tui]
+$ zotero-cli tui
+```
+
+
+## :speech_balloon: Ask Your Documents
+
+This feature allows to ask questions to your Zotero documents. They are indexed locally with [llama.cpp](https://github.com/abetlen/llama-cpp-python) and answers are generated either by a local model or by Claude, ChatGPT or Gemini. With an online model, your questions and the related excerpts of your documents are sent to its provider. See the [documentation](https://zotero-cli.readthedocs.io/en/latest/llm.html) for more details.
 
 - Install optional dependencies
 
 ```sh
-$ pip install zotero-cli-tool[gpt]
+$ pip install zotero-cli-tool[llm]     # local models only
+$ pip install zotero-cli-tool[claude]  # or chatgpt, or gemini
 ```
 
-- Install a model, either downloaded (by default: `Llama-3.2-3B-Instruct-Q4_K_M.gguf`, 2GB) or from any local GGUF file
+- Install a local model, either downloaded (by default: `Llama-3.2-3B-Instruct-Q4_K_M.gguf`, 2GB) or from any local GGUF file
 
 ```sh
 $ zotero-cli install --download
 $ zotero-cli install path/to/model.gguf
+```
+
+- Or select an online model
+
+```sh
+$ ant auth login   # or set ANTHROPIC_API_KEY, ant CLI: https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart
+$ zotero-cli select claude   # or chatgpt with OPENAI_API_KEY, or gemini with GEMINI_API_KEY
 ```
 
 - Ingest your documents (only new and modified ones are processed the next times)

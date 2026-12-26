@@ -22,7 +22,8 @@ $ git clone https://github.com/dhondta/zotero-cli
 $ cd zotero-cli
 $ pip install -e .
 $ pip install flake8 pytest
-$ pip install numpy pdfminer.six tqdm  # for testing the GPT feature, its LLM backend is not needed
+$ pip install numpy pdfminer.six textual tqdm  # for testing the optional features, llama.cpp is not needed
+$ pip install anthropic google-genai openai    # for testing the online models, with a fake server
 $ flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics
 $ pytest
 ```

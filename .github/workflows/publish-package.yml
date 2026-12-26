@@ -30,7 +30,8 @@ jobs:
       run: |
         python -m pip install --upgrade pip
         python -m pip install flake8 pytest
-        python -m pip install numpy pdfminer.six tqdm  # for testing the GPT feature, without its LLM backend
+        # for testing the optional features, without llama.cpp ; online models are tested with a fake server
+        python -m pip install anthropic google-genai numpy openai pdfminer.six textual tqdm
         pip install -r requirements.txt
         pip install .
     - name: Lint with flake8

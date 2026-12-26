@@ -1,8 +1,9 @@
 # -*- coding: UTF-8 -*-
-"""Local GPT: ingest the documents of the Zotero storage in a database and ask questions about them.
+"""Ingest the documents of the Zotero storage in a database and ask questions about them to a language model.
 
-Everything runs locally: llama.cpp computes the embeddings of the documents, stored in an SQLite database, and generates
-the answers from the excerpts that are the most similar to the question.
+Documents are always indexed locally: llama.cpp computes their embeddings, stored in an SQLite database. Answers are
+generated from the excerpts that are the most similar to the question, either by a local model, also run with llama.cpp,
+or by an online one (Claude, ChatGPT or Gemini), to which only the question and these excerpts are sent.
 The optional dependencies are only imported when needed ; so, this module can be imported without them.
 """
 import importlib
@@ -13,25 +14,30 @@ import shutil
 import sqlite3
 import zipfile
 from concurrent.futures import ProcessPoolExecutor
+from contextlib import contextmanager
 from multiprocessing import get_context
 from pathlib import Path
 from tinyscript.helpers import colored, std_input
 
 
-__all__ = ["ask", "ingest", "install", "select", "COMMANDS", "GPTError", "MODEL_DEFAULT_NAME", "MODELS"]
+__all__ = ["ask", "ingest", "install", "models", "select", "COMMANDS", "LLMError", "MODEL_DEFAULT_NAME", "MODELS",
+           "PROVIDERS"]
 
-COMMANDS = ["ask", "ingest", "install", "select"]
+COMMANDS = ["ask", "ingest", "install", "models", "select"]
 
 # paths are not created at import
 DATA_DIR = Path("~/Zotero")
-DB_PATH = Path("~/.zotero/gpt.db")
+DB_PATH = Path("~/.zotero/llm.db")
+FORMER_DB_NAME = "gpt.db"  # up to version 1.8
 MODEL_PATH = Path("~/.zotero/models")
 
 CHUNK_OVERLAP = 100
 CHUNK_SIZE = 800  # characters ; what exceeds 512 tokens is ignored by the embedding model
 MAX_TOKENS = 768
 MODEL_N_CTX = 4096
-N_CHUNKS = 5
+N_CHUNKS = 5  # for local models, limited by their context
+ONLINE_MAX_TOKENS = 16000  # this includes the reasoning of the model
+ONLINE_N_CHUNKS = 20
 # by default, llama.cpp processes batches with all the logical CPUs ; using physical cores only is several times faster
 N_THREADS = max(1, (os.cpu_count() or 1) // 2)
 SYSTEM_PROMPT = "You answer questions about scientific documents. Use only the excerpts given by the user. If they " \
@@ -62,16 +68,21 @@ MODELS = {
 _logger = logging.getLogger("zotero-cli")
 
 
-class GPTError(Exception):
+class LLMError(Exception):
     """ Error to be reported to the user without a traceback. """
 
 
-def _require(module):
+def _require(module, extra="llm"):
     """ Import an optional dependency. """
     try:
         return importlib.import_module(module)
     except ImportError as e:
-        raise GPTError(f"Missing dependency ({e}) ; install the GPT feature with: pip install zotero-cli-tool[gpt]")
+        raise LLMError(f"Missing dependency ({e}) ; install it with: pip install zotero-cli-tool[{extra}]")
+
+
+def _progress(factory=None):
+    """ Get the class for displaying progress, following tqdm's interface: context manager with .update(n). """
+    return factory or _require("tqdm").tqdm
 
 
 # --- text extraction ---
@@ -157,13 +168,13 @@ def _load(path):
 
 class Embedder:
     """ Compute normalized embeddings with a small dedicated model, downloaded the first time that it is used. """
-    def __init__(self, logger):
+    def __init__(self, logger, progress=None):
         path = MODEL_PATH.expanduser() / "embedding" / EMBEDDING_MODEL
         llama_cpp = _require("llama_cpp")
         if not path.exists():
             path.parent.mkdir(parents=True, exist_ok=True)
             logger.info(f"Downloading embedding model '{EMBEDDING_MODEL}'...")
-            _download(EMBEDDING_MODEL_URL, path)
+            _download(EMBEDDING_MODEL_URL, path, progress)
         self._llm = llama_cpp.Llama(model_path=str(path), embedding=True, n_ctx=512, n_batch=512, verbose=False,
                                     n_threads=N_THREADS, n_threads_batch=N_THREADS)
     
@@ -178,6 +189,8 @@ class Database:
     def __init__(self):
         path = DB_PATH.expanduser()
         path.parent.mkdir(parents=True, exist_ok=True)
+        if not path.exists() and (former := path.with_name(FORMER_DB_NAME)).is_file():
+            former.rename(path)
         self._db = sqlite3.connect(str(path))
         with self._db:
             self._db.execute("CREATE TABLE IF NOT EXISTS documents (source TEXT PRIMARY KEY, mtime INTEGER)")
@@ -222,16 +235,16 @@ class Database:
                 for i in np.argsort(-scores)[:n]]
 
 
-def ingest(data_dir=None, logger=None, **kw):
+def ingest(data_dir=None, logger=None, progress=None, **kw):
     """ Synchronize the database with the documents of the Zotero storage. """
-    logger, tqdm = logger or _logger, _require("tqdm").tqdm
+    logger = logger or _logger
     storage = Path(data_dir or DATA_DIR).expanduser() / "storage"
     if not storage.is_dir():
-        raise GPTError(f"Zotero storage '{storage}' does not exist ; set Zotero's data directory with --data-dir")
+        raise LLMError(f"Zotero storage '{storage}' does not exist ; set Zotero's data directory with --data-dir")
     files = {p.relative_to(storage).as_posix(): p for p in sorted(storage.rglob("*"))
              if p.suffix.lower() in EXTRACTORS and not p.name.startswith(".") and p.is_file()}
     if len(files) == 0:
-        raise GPTError(f"No supported document found in '{storage}'")
+        raise LLMError(f"No supported document found in '{storage}'")
     _require("pdfminer")
     with Database() as db:
         known, mtimes = db.documents(), {source: int(path.stat().st_mtime) for source, path in files.items()}
@@ -241,10 +254,10 @@ def ingest(data_dir=None, logger=None, **kw):
         logger.info(f"{len(todo)} document(s) to ingest, {len(files) - len(todo)} already up to date")
         if len(todo) == 0:
             return
-        embed, n_failed, n_empty = Embedder(logger), 0, 0
+        embed, n_failed, n_empty = Embedder(logger, progress), 0, 0
         # NB: llama.cpp uses threads, with which forking is not safe
         with ProcessPoolExecutor(min(len(todo), N_THREADS, 4), mp_context=get_context("spawn")) as pool, \
-             tqdm(total=len(todo)) as progress:
+             _progress(progress)(total=len(todo)) as bar:
             try:
                 for source, (chunks, error) in zip(todo, pool.map(_load, [str(files[s]) for s in todo])):
                     if error:  # not stored ; so, this will be tried again the next time
@@ -256,7 +269,7 @@ def ingest(data_dir=None, logger=None, **kw):
                             n_empty += 1
                             logger.warning(f"No text in '{source}' (scanned document ?)")
                         db.store(source, mtimes[source], chunks, embed(chunks) if len(chunks) > 0 else [])
-                    progress.update()
+                    bar.update(1)
             except BaseException:
                 pool.shutdown(wait=False, cancel_futures=True)
                 raise
@@ -272,43 +285,44 @@ def installed_models():
 
 
 def selected_model():
-    """ Get the name of the selected model, or None. """
+    """ Get the name of the selected model, or None. An online model is never used without having been selected. """
     models, default = installed_models(), MODEL_PATH.expanduser() / "default"
     name = default.read_text().strip() if default.is_file() else ""
     # the selected model can be missing, e.g. if it was a model in the former .bin format
-    return name if name in models else MODEL_DEFAULT_NAME if MODEL_DEFAULT_NAME in models else \
+    return name if name in models or _parse(name)[0] else MODEL_DEFAULT_NAME if MODEL_DEFAULT_NAME in models else \
            models[0] if len(models) > 0 else None
 
 
 def _check_model(path):
     with open(path, "rb") as f:
         if f.read(4) != b"GGUF":
-            raise GPTError(f"'{path}' is not a model in the GGUF format")
+            raise LLMError(f"'{path}' is not a model in the GGUF format")
 
 
-def _download(url, destination):
+def _download(url, destination, progress=None):
     """ Download a file, only creating the destination once it is complete and checked. """
-    requests, tqdm = _require("requests"), _require("tqdm").tqdm
+    requests = _require("requests")
     partial = destination.with_name(destination.name + ".part")
     try:
         with requests.get(url, stream=True, timeout=30) as response:
             response.raise_for_status()
             size = int(response.headers.get("content-length") or 0)
-            with partial.open("wb") as f, tqdm(total=size or None, unit="B", unit_scale=True) as progress:
+            with partial.open("wb") as f, \
+                 _progress(progress)(total=size or None, unit="B", unit_scale=True) as bar:
                 for data in response.iter_content(chunk_size=1 << 20):
                     f.write(data)
-                    progress.update(len(data))
+                    bar.update(len(data))
         if size and partial.stat().st_size != size:
-            raise GPTError(f"Incomplete download of {url}")
+            raise LLMError(f"Incomplete download of {url}")
         _check_model(partial)
         partial.replace(destination)
     except requests.exceptions.RequestException as e:
-        raise GPTError(f"Could not download {url} ({e})")
+        raise LLMError(f"Could not download {url} ({e})")
     finally:
         partial.unlink(missing_ok=True)
 
 
-def install(name=MODEL_DEFAULT_NAME, download=False, logger=None, **kw):
+def install(name=MODEL_DEFAULT_NAME, download=False, logger=None, progress=None, **kw):
     """ Install and select a model, either copied from a local GGUF file or downloaded. """
     logger, source = logger or _logger, Path(name).expanduser()
     destination = MODEL_PATH.expanduser() / source.name
@@ -316,7 +330,7 @@ def install(name=MODEL_DEFAULT_NAME, download=False, logger=None, **kw):
         logger.warning(f"Model '{source.name}' is already installed")
     elif source.is_file():
         if source.suffix != ".gguf":
-            raise GPTError(f"'{source}' is not a .gguf file")
+            raise LLMError(f"'{source}' is not a .gguf file")
         _check_model(source)
         destination.parent.mkdir(parents=True, exist_ok=True)
         partial = destination.with_name(destination.name + ".part")
@@ -326,73 +340,280 @@ def install(name=MODEL_DEFAULT_NAME, download=False, logger=None, **kw):
         finally:
             partial.unlink(missing_ok=True)
     elif name not in MODELS:
-        raise GPTError(f"'{name}' is neither an existing file nor one of the downloadable models:\n- " +
+        if _parse(name)[0]:
+            raise LLMError(f"'{name}' is an online model ; it only needs to be selected: zotero-cli select {name}")
+        raise LLMError(f"'{name}' is neither an existing file nor one of the downloadable models:\n- " +
                        "\n- ".join(MODELS))
     elif not download:
-        raise GPTError(f"Model '{name}' is not available locally ; use --download to get it from {MODELS[name]}")
+        raise LLMError(f"Model '{name}' is not available locally ; use --download to get it from {MODELS[name]}")
     else:
         destination.parent.mkdir(parents=True, exist_ok=True)
         logger.info(f"Downloading model '{name}'...")
-        _download(MODELS[name], destination)
+        _download(MODELS[name], destination, progress)
     select(source.name, logger)
 
 
 def select(name, logger=None, **kw):
-    """ Select the installed model to be used for answering questions. """
-    if name not in installed_models():
-        raise GPTError(f"Model '{name}' is not installed ; installed models: {', '.join(installed_models()) or 'none'}")
-    (MODEL_PATH.expanduser() / "default").write_text(name)
-    (logger or _logger).info(f"Selected model '{name}'")
+    """ Select the model to be used for answering questions, either installed or online. """
+    logger, provider = logger or _logger, _check_name(name)
+    folder = MODEL_PATH.expanduser()
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "default").write_text(name)
+    logger.info(f"Selected model '{name}'")
+    if provider:
+        logger.warning(provider.notice())
+
+
+def models(provider=None, logger=None, **kw):
+    """ List the available models: the local ones and the online providers, or the models of the given provider. """
+    if provider:
+        online = PROVIDERS[provider]()
+        try:
+            for name in online.models():
+                print(f"{provider}:{name}")
+        finally:
+            online.close()
+        return
+    selected, installed = selected_model(), installed_models()
+    mark = lambda name: "* " if name == selected else "  "
+    print("Installed models:")
+    for name in installed:
+        print(f"{mark(name)}{name}")
+    print("Downloadable models:")
+    for name in MODELS:
+        if name not in installed:
+            print(f"  {name}")
+    print("Online models:")
+    for name, cls in PROVIDERS.items():
+        print(f"{mark(name)}{name} ({cls.default} by {cls.company})")
+    if selected not in [None, *installed, *PROVIDERS]:
+        print(f"{mark(selected)}{selected}")
+
+
+# --- backends ---
+
+class LocalModel:
+    """ Model in the GGUF format, run with llama.cpp. """
+    n_chunks = N_CHUNKS
+
+    def __init__(self, name):
+        self._llm = _require("llama_cpp").Llama(model_path=str(MODEL_PATH.expanduser() / name), n_ctx=MODEL_N_CTX,
+                                                n_threads=N_THREADS, n_threads_batch=N_THREADS, verbose=False)
+
+    def answer(self, system, prompt):
+        for part in self._llm.create_chat_completion([
+            {'role': "system", 'content': system}, {'role': "user", 'content': prompt},
+        ], stream=True, temperature=.2, max_tokens=MAX_TOKENS):
+            yield part['choices'][0]['delta'].get('content') or ""
+
+    def close(self):
+        self._llm.close()
+
+
+class OnlineModel:
+    """ Base class of the online providers, relying on their official Python libraries.
+
+    A provider defines how to create its client, to yield the parts of an answer and to list its models. API keys are
+    read by these libraries from the environment ; they are neither stored nor logged here.
+    """
+    n_chunks = ONLINE_N_CHUNKS
+
+    def __init__(self, model=None):
+        self.model = model or self.default
+        module = _require(self.module, self.extra)
+        with self._errors():
+            self._client = self._connect(module)
+
+    @classmethod
+    def notice(cls):
+        return f"Your questions and the related excerpts of your documents will be sent to {cls.company}"
+
+    @contextmanager
+    def _errors(self):
+        """ Convert the errors of the provider's library, whose classes have no common ancestor. """
+        try:
+            yield
+        except LLMError:
+            raise
+        except Exception as e:
+            _logger.debug(f"{self.company} API error", exc_info=True)
+            status, message = getattr(e, "status_code", None) or getattr(e, "code", None), str(e)
+            if status in [401, 403] or \
+               status is None and re.search(r"api.?key|authentication|credentials", message, re.I):
+                message += f"\nTo get access to {self.company}'s API: {self.access}"
+            elif status == 404:
+                message += f"\nTo list the available models: zotero-cli models {self.extra}"
+            elif status == 429:
+                message += f"\nCheck the usage limits and the credits of your {self.company} account"
+            raise LLMError(f"{self.company}: {message or type(e).__name__}") from e
+
+    def answer(self, system, prompt):
+        with self._errors():
+            yield from self._stream(system, prompt)
+
+    def models(self):
+        """ List the identifiers of the text models. """
+        with self._errors():
+            names = [self._model_id(m) for m in self._client.models.list()]
+        return sorted(n for n in names if n.startswith(self.prefix))
+
+    def _model_id(self, model):
+        return model.id
+
+    def _incomplete(self, reason):
+        return LLMError(f"{self.company}: the answer is incomplete ({reason})")
+
+    def close(self):
+        self._client.close()
+
+
+class Claude(OnlineModel):
+    company, module, extra, prefix, default = "Anthropic", "anthropic", "claude", "claude-", "claude-opus-5-6"
+    access = "sign in with 'ant auth login' or set ANTHROPIC_API_KEY " \
+             "(https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart)"
+
+    def _connect(self, anthropic):
+        return anthropic.Anthropic()
+
+    def _stream(self, system, prompt):
+        # some questions, e.g. about malware, can be declined by mistake ; with "fallbacks", another model then answers
+        with self._client.beta.messages.stream(model=self.model, max_tokens=ONLINE_MAX_TOKENS, system=system,
+                                               messages=[{'role': "user", 'content': prompt}], fallbacks="default",
+                                               betas=["server-side-fallback-2026-07-01"]) as stream:
+            yield from stream.text_stream
+            reason = stream.get_final_message().stop_reason
+        if reason != "end_turn":
+            raise self._incomplete(reason)
+
+
+class ChatGPT(OnlineModel):
+    company, module, extra, prefix, default = "OpenAI", "openai", "chatgpt", "gpt-", "gpt-6.2-sol"
+    access = "set OPENAI_API_KEY (https://platform.openai.com/api-keys)"
+
+    def _connect(self, openai):
+        return openai.OpenAI()
+
+    def _stream(self, system, prompt):
+        with self._client.responses.create(model=self.model, instructions=system, input=prompt, stream=True,
+                                           max_output_tokens=ONLINE_MAX_TOKENS, store=False) as stream:
+            for event in stream:
+                if event.type in ["response.output_text.delta", "response.refusal.delta"]:
+                    yield event.delta
+                elif event.type == "response.incomplete":
+                    raise self._incomplete(getattr(event.response.incomplete_details, "reason", None) or "unknown")
+                elif event.type == "response.failed":
+                    raise self._incomplete(getattr(event.response.error, "message", None) or "unknown")
+                elif event.type == "error":
+                    raise self._incomplete(event.message)
+
+
+class Gemini(OnlineModel):
+    company, module, extra, prefix, default = "Google", "google.genai", "gemini", "gemini-", "gemini-3.8-flash"
+    access = "set GEMINI_API_KEY (https://aistudio.google.com/docs/api-key)"
+
+    def _connect(self, genai):
+        return genai.Client()
+
+    def _stream(self, system, prompt):
+        with self._client.interactions.create(model=self.model, system_instruction=system, input=prompt, stream=True,
+                                              generation_config={'max_output_tokens': ONLINE_MAX_TOKENS},
+                                              store=False) as stream:
+            for event in stream:
+                if event.event_type == "step.delta" and event.delta.type == "text":
+                    yield event.delta.text
+                elif event.event_type == "interaction.completed" and event.interaction.status != "completed":
+                    raise self._incomplete(event.interaction.status)
+                elif event.event_type == "error":
+                    raise self._incomplete(getattr(event.error, "message", None) or "unknown")
+
+    def _model_id(self, model):
+        return model.name.split("/")[-1]
+
+
+PROVIDERS = {'claude': Claude, 'chatgpt': ChatGPT, 'gemini': Gemini}
+
+
+def _parse(name):
+    """ Get the provider's class and the model from the name of an online model, that is, either a provider alone (for
+         its default model) or [provider]:[model] ; otherwise, get (None, name). """
+    provider, _, model = name.partition(":")
+    return (PROVIDERS[provider], model or None) if provider in PROVIDERS else (None, name)
+
+
+def _check_name(name):
+    """ Check that a model can be used and get its provider's class, or None for a local model. """
+    provider, _ = _parse(name)
+    if provider is None and name not in installed_models():
+        raise LLMError(f"Model '{name}' is not installed ; installed models: {', '.join(installed_models()) or 'none'}"
+                       f"\nOnline models: {', '.join(PROVIDERS)} or [provider]:[model], e.g. claude:{Claude.default}")
+    return provider
 
 
 # --- questions ---
 
-def _answer(llm, excerpts, question, stream=True):
-    """ Print the answer to a single question, based on the given excerpts. """
-    context = "\n\n".join(f"[{source.split('/')[-1]}]\n{text}" for source, text in excerpts)
-    answer = ""
-    for part in llm.create_chat_completion([
-        {'role': "system", 'content': SYSTEM_PROMPT},
-        {'role': "user", 'content': f"Excerpts:\n\n{context}\n\nQuestion: {question}"},
-    ], stream=True, temperature=.2, max_tokens=MAX_TOKENS):
-        token = part['choices'][0]['delta'].get('content') or ""
-        answer += token
-        if stream:
-            print(token, end="", flush=True)
-    print("" if stream else answer)
+class Assistant:
+    """ Answer questions about the ingested documents with a language model, either installed or online. """
+    def __init__(self, name=None, logger=None, progress=None):
+        logger, self.name = logger or _logger, name or selected_model()
+        if self.name is None:
+            raise LLMError("No model installed ; use: zotero-cli install --download\n"
+                           f"Or select an online model ({', '.join(PROVIDERS)}), e.g.: zotero-cli select claude")
+        provider = _check_name(self.name)
+        _require("llama_cpp")  # also needed with online models, for searching in the documents
+        with Database() as db:
+            if len(db) == 0:
+                raise LLMError("No document ingested yet ; use: zotero-cli ingest")
+        self._embed = Embedder(logger, progress)
+        if provider:
+            self._model = provider(_parse(self.name)[1])
+            logger.warning(f"{provider.notice()} (model: {self._model.model})")
+        else:
+            logger.info(f"Loading model '{self.name}'...")
+            self._model = LocalModel(self.name)
+    
+    def ask(self, question):
+        """ Get the (source, text) excerpts related to a question and a generator of the parts of the answer. """
+        # NB: SQLite connections cannot be shared between threads ; so, open one per question
+        with Database() as db:
+            excerpts = db.search(self._embed([EMBEDDING_QUERY_PREFIX + question])[0], self._model.n_chunks) \
+                       if len(db) > 0 else []
+        context = "\n\n".join(f"[{source.split('/')[-1]}]\n{text}" for source, text in excerpts)
+        return excerpts, self._model.answer(SYSTEM_PROMPT, f"Excerpts:\n\n{context}\n\nQuestion: {question}")
+    
+    def close(self):
+        self._model.close()
 
 
 def ask(name=None, show_content=False, show_source=False, mute_stream=False, logger=None, **kw):
     """ Open a prompt for asking questions about the ingested documents. """
-    name = name or selected_model()
-    if name is None:
-        raise GPTError("No model installed ; use: zotero-cli install --download")
-    if name not in installed_models():
-        raise GPTError(f"Model '{name}' is not installed ; installed models: {', '.join(installed_models()) or 'none'}")
-    llama_cpp, logger = _require("llama_cpp"), logger or _logger
-    with Database() as db:
-        if len(db) == 0:
-            raise GPTError("No document ingested yet ; use: zotero-cli ingest")
-        embed = Embedder(logger)
-        logger.info(f"Loading model '{name}'...")
-        llm = llama_cpp.Llama(model_path=str(MODEL_PATH.expanduser() / name), n_ctx=MODEL_N_CTX, verbose=False,
-                              n_threads=N_THREADS, n_threads_batch=N_THREADS)
-        try:
-            while True:
-                question = std_input("\nEnter a query (or \"exit\"): ", style=["bold", "cyan"])
-                if question in ["exit", "x"]:
-                    break
-                if question == "":
-                    continue
-                excerpts = db.search(embed([EMBEDDING_QUERY_PREFIX + question])[0], N_CHUNKS)
-                _answer(llm, excerpts, question, not mute_stream)
-                if show_source or show_content:
-                    print(colored("\nSource documents:", style=["bold", "cyan"]))
-                    for source in dict.fromkeys(source for source, _ in excerpts):
-                        print(f"- {source}")
-                        for text in [t for s, t in excerpts if s == source and show_content]:
-                            print(f"    {text}\n")
-        except (EOFError, KeyboardInterrupt):
-            print("")
-        finally:
-            llm.close()
+    logger = logger or _logger
+    assistant = Assistant(name, logger)
+    try:
+        while True:
+            question = std_input("\nEnter a query (or \"exit\"): ", style=["bold", "cyan"])
+            if question in ["exit", "x"]:
+                break
+            if question == "":
+                continue
+            excerpts, answer = assistant.ask(question)
+            try:
+                if mute_stream:
+                    print("".join(answer))
+                else:
+                    for part in answer:
+                        print(part, end="", flush=True)
+                    print("")
+            except LLMError as e:  # e.g. network error ; this does not prevent from asking again
+                print("")
+                logger.error(e)
+                continue
+            if show_source or show_content:
+                print(colored("\nSource documents:", style=["bold", "cyan"]))
+                for source in dict.fromkeys(source for source, _ in excerpts):
+                    print(f"- {source}")
+                    for text in [t for s, t in excerpts if s == source and show_content]:
+                        print(f"    {text}\n")
+    except (EOFError, KeyboardInterrupt):
+        print("")
+    finally:
+        assistant.close()

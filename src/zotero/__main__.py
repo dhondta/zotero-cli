@@ -2,7 +2,7 @@
 from tinyscript import *
 
 from .__info__ import __author__, __email__, __source__, __version__
-from . import gpt
+from . import llm
 from .__init__ import *
 
 
@@ -25,7 +25,11 @@ __examples__  = [
     "list citations --desc -f \"citations:>10\"",
     "show title DOI",
     "show title date zscc -s date -l '>zscc:10'",
+    "tui year title rank -s \">rank\"",
 ]
+
+
+ONLINE = "online models: {} or [provider]:[model]".format(", ".join(llm.PROVIDERS))
 
 
 def _domains(url_no_check):
@@ -72,10 +76,11 @@ def main():
     parser.add_argument("-k", "--key", help="API key",
                         note="if not specified while 'id' is, 'key' is asked as a password")
     parser.add_argument("-r", "--reset", action="store_true", help="remove cached collections and items")
-    # commands: count | export | list | plot | reset | show | view
+    # commands: count | export | list | plot | reset | show | tui | view
     sparsers = parser.add_subparsers(dest="command", help="command to be executed")
-    cask = sparsers.add_parser("ask", help="ask questions to your Zotero documents", category="GPT")
-    cask.add_argument("name", nargs="?", help="name of an installed model", note="if not defined, the selected model")
+    cask = sparsers.add_parser("ask", help="ask questions to your Zotero documents", category="LLM")
+    cask.add_argument("name", nargs="?", help="name of an installed or online model",
+                      note=f"if not defined, the selected model ; {ONLINE}")
     cask.add_argument("-c", "--show-content", action="store_true", help="show the excerpts used from source documents")
     cask.add_argument("-m", "--mute-stream", action="store_true", help="show the answer only once it is complete")
     cask.add_argument("-s", "--show-source", action="store_true", help="show source documents")
@@ -91,12 +96,12 @@ def main():
     cexpt.add_argument("--url-no-check", nargs="*", help="either a domain or a file with one domain per line for "
                                                          "skipping URL check")
     _set_args(cexpt, "filter", "limit", "query", "sort")
-    cingest = sparsers.add_parser("ingest", help="ingest Zotero documents", category="GPT")
-    cingest.add_argument("-d", "--data-dir", default=str(gpt.DATA_DIR), help="Zotero's data directory",
+    cingest = sparsers.add_parser("ingest", help="ingest Zotero documents", category="LLM")
+    cingest.add_argument("-d", "--data-dir", default=str(llm.DATA_DIR), help="Zotero's data directory",
                          note="the ingested documents are kept in sync with this directory")
-    cinst = sparsers.add_parser("install", help="install and select a GPT model", category="GPT")
-    cinst.add_argument("name", default=gpt.MODEL_DEFAULT_NAME, nargs="?", help="path to a GGUF file or model name",
-                       note="downloadable models:\n - {}".format("\n - ".join(gpt.MODELS)))
+    cinst = sparsers.add_parser("install", help="install and select a local language model", category="LLM")
+    cinst.add_argument("name", default=llm.MODEL_DEFAULT_NAME, nargs="?", help="path to a GGUF file or model name",
+                       note="downloadable models:\n - {}".format("\n - ".join(llm.MODELS)))
     cinst.add_argument("-d", "--download", action="store_true", help="download the model if not available locally")
     clist = sparsers.add_parser("list", help="list distinct values for the given field", category="read")
     clist.add_argument("field", help="field whose distinct values are to be listed")
@@ -107,16 +112,24 @@ def main():
     cmark.add_argument("marker", choices=[x for p in MARKERS for x in p[:2]], help="marker to be set",
                        note="possible values:\n - {}".format("\n - ".join(f"{p[0]}: {p[2]}" for p in MARKERS)))
     _set_args(cmark, "filter", "limit", "query", "sort")
+    cmodels = sparsers.add_parser("models", help="list the available language models", category="LLM")
+    cmodels.add_argument("provider", nargs="?", choices=list(llm.PROVIDERS), help="list the models of this provider",
+                         note="this requires an access to its API")
     cplot = sparsers.add_parser("plot", help="plot various information", category="read")
     cplot.add_argument("chart", choices=CHARTS, help="chart to be plotted")
     _set_args(cplot, "filter", "query")
     creset = sparsers.add_parser("reset", help="reset cached collections and items", category="manage")
     creset.add_argument("-r", "--reset-items", action="store_true", help="reset items only")
-    cselect = sparsers.add_parser("select", help="select the GPT model to be used", category="GPT")
-    cselect.add_argument("name", help="name of an installed model")
+    cselect = sparsers.add_parser("select", help="select the language model to be used", category="LLM")
+    cselect.add_argument("name", help="name of an installed or online model", note=ONLINE)
     cshow = sparsers.add_parser("show", help="show a list of items", category="read")
     cshow.add_argument("fields", nargs="*", help="field to be shown")
     _set_args(cshow, "filter", "limit", "query", "sort")
+    ctui = sparsers.add_parser("tui", help="open the text user interface", category="read")
+    ctui.add_argument("fields", nargs="*", help="field to be shown", note="if not defined, the last ones used")
+    ctui.add_argument("-d", "--data-dir", default=str(llm.DATA_DIR), help="Zotero's data directory",
+                      note="this is used for opening attachments and for ingesting documents")
+    _set_args(ctui, "filter", "limit", "query", "sort")
     sparsers.add_parser("update", help="reset the cache and redownload collections and items", category="manage")
     cview = sparsers.add_parser("view", help="view a single item", category="read")
     cview.add_argument("name", help="field name for selection")
@@ -125,11 +138,11 @@ def main():
     initialize(noargs_action="usage")
     args.logger = logger
     args.api_id, args.api_key = args.id, args.key
-    # GPT commands work on the local storage of Zotero ; they need neither the credentials nor the cached library
-    if args.command in gpt.COMMANDS:
+    # LLM commands work on the local storage of Zotero ; they need neither the credentials nor the cached library
+    if args.command in llm.COMMANDS:
         try:
-            getattr(gpt, args.command)(**vars(args))
-        except gpt.GPTError as e:
+            getattr(llm, args.command)(**vars(args))
+        except llm.LLMError as e:
             logger.critical(e)
             sys.exit(1)
         return
@@ -153,6 +166,14 @@ def main():
     elif args.command == "update":
         args.reset = True
         ZoteroCLI(**vars(args))
+    elif args.command == "tui":
+        try:
+            from .tui import run
+        except ImportError as e:
+            logger.critical(f"Missing dependency ({e}) ; install the text user interface with: "
+                            "pip install zotero-cli-tool[tui]")
+            sys.exit(1)
+        run(**vars(args))
     else:
         if args.command == "export":
             args.url_no_check = l = _domains(args.url_no_check)

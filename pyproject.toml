@@ -45,11 +45,29 @@ dependencies = [
 dynamic = ["version"]
 
 [project.optional-dependencies]
+chatgpt = [
+  "openai>=3.0",
+  "zotero-cli-tool[llm]",
+]
+claude = [
+  "anthropic>=2.0",
+  "zotero-cli-tool[llm]",
+]
+gemini = [
+  "google-genai>=2.0",
+  "zotero-cli-tool[llm]",
+]
 gpt = [
+  "zotero-cli-tool[llm]",  # former name
+]
+llm = [
   "llama-cpp-python>=0.3",
   "numpy",
   "pdfminer.six",
   "tqdm",
+]
+tui = [
+  "textual>=8.0",
 ]
 
 [project.readme]

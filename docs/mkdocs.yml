@@ -9,7 +9,8 @@ docs_dir: pages
 nav:
   - Home: index.md
   - Usage: usage.md
-  - Local GPT: gpt.md
+  - Text user interface: tui.md
+  - Ask your documents: llm.md
   - FAQ: faq.md
   - Contributing: contributing.md
 extra:

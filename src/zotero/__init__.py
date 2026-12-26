@@ -7,6 +7,7 @@ import requests
 import xlsxwriter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
+from functools import lru_cache
 from getpass import getpass
 from pyzotero import zotero, zotero_errors
 from tinyscript import *
@@ -162,6 +163,14 @@ def _lower_title(title):
     return re.sub(r"^([A-Z][a-z]+(?:[-_][A-Z]?[a-z]+)*)", lambda p: g(p)[0] + g(p)[1:].lower(), title)
 
 
+@lru_cache(maxsize=None)
+def _parse_date(date_str):
+    """ Parse a date only once, as this is slow while computing e.g. ranks requires the same dates many times. """
+    dt = ts.dateparse(date_str)
+    # Zotero's timestamps (e.g. dateAdded) are timezone-aware ; make them comparable with the other dates
+    return dt.astimezone(timezone.utc).replace(tzinfo=None) if dt and dt.tzinfo else dt
+
+
 def _to_number(value):
     """ Convert to a number ; NaN makes any comparison false for values that are not numbers (e.g. "" or "QA76"). """
     try:
@@ -279,10 +288,14 @@ class ZoteroCLI:
                 if f not in self._valid_fields:
                     self._valid_fields.append(f)
         # also append computed fields to the list of valid fields
-        for f in ["abstractShortNote", "attachments", "authors", "editors", "firstAuthor", "selected"] + \
+        for f in ["key", "title", "date", "itemType", "abstractShortNote", "attachments", "authors", "editors", "firstAuthor", "selected"] + \
                  INTEGER_FIELDS + NOTE_FIELDS:
             if f not in self._valid_fields:
                 self._valid_fields.append(f)
+    
+    def get(self, key):
+        """ Get the raw data of an item, attachment, note, annotation or collection from its key, or None. """
+        return self.__objects.get(key)
     
     def _collection_names(self, item):
         """ Get the names of the collections holding the given item. """
@@ -640,6 +653,10 @@ class ZoteroCLI:
         return [ZoteroCLI.header(f) for f in fields], data
     
     def _marks(self, marker, filters=None, sort=None, desc=False, limit=None):
+        """ Mark the items selected with the given filters and limit. """
+        self.mark_items([row[0] for row in self._items(["key"], filters, sort, desc, limit, True)[1]], marker)
+    
+    def mark_items(self, keys, marker):
         """ Mark the selected items with a specified marker.
         
         NB: by convetion, a marker can be submitted as its negation with the "un" prefix ; e.g. read <> unread
@@ -653,9 +670,7 @@ class ZoteroCLI:
         if m1 is None:
             raise ValueError("Bad marker (should be one of: {})".format("|".join(x for p in MARKERS for x in p[:2])))
         self.marks.setdefault(marker, [])
-        _, data = self._items(["key"], filters, sort, desc, limit, True)
-        for row in data:
-            k = row[0]
+        for k in keys:
             if negate:
                 try:
                     self.marks[marker].remove(k)
@@ -770,25 +785,27 @@ class ZoteroCLI:
         self.logger.debug(f"Creating {output_format.upper()} file...")
         getattr(r, output_format)(save_to_file=True)
     
-    @ts.try_or_die(exc=ValueError, trace=False)
-    def list(self, field, filters=None, desc=False, limit=None, **kw):
-        """ List field's values while applying filters. """
+    def _values(self, field, filters=None):
+        """ Get the sorted distinct values of a field with their number of occurrences. """
         if field in ["collections", "fields"]:
             l = [c['data']['name'] for c in self.collections] if field == "collections" else self._valid_fields
             self.logger.warning(f"Filters are not applicable to field: {field}")
         else:
             l = [row[0] for row in self._items([field], filters)[1]]
-        if len(l) == 0:
+        separator = ";" if field in ["attachments", "tags"] else ", " if field in ["authors", "creators", "editors"] else \
+                    None
+        counts = {}
+        for value in l:
+            for x in ([value] if separator is None else value.split(separator)):
+                counts[x] = counts.get(x, 0) + 1
+        return [(x, counts[x]) for x in sorted(counts, key=lambda x: ZoteroCLI.sort(x, field)) if x != "-"]
+    
+    @ts.try_or_die(exc=ValueError, trace=False)
+    def list(self, field, filters=None, desc=False, limit=None, **kw):
+        """ List field's values while applying filters. """
+        data = [[value] for value, _ in self._values(field, filters)]
+        if len(data) == 0:
             return
-        if field in ["attachments", "tags"]:
-            tmp, l = l[:], []
-            for x in tmp:
-                l.extend(x.split(";"))
-        elif field in ["authors", "creators", "editors"]:
-            tmp, l = l[:], []
-            for x in tmp:
-                l.extend(x.split(", "))
-        data = [[x] for x in sorted(set(l), key=lambda x: ZoteroCLI.sort(x, field)) if x != "-"]
         if desc:
             data = data[::-1]
         if limit is not None:
@@ -803,16 +820,18 @@ class ZoteroCLI:
                              "filter \"key:.\")")
         self._marks(marker, filters, sort, desc, limit)
     
+    def _software_in_time(self, filters=None):
+        """ Get the titles of software per year, with 1900 for those with no date. """
+        data = {}
+        for i in self._filter(["title", "date"], ["itemType:computer program"] + (filters or [])):
+            data.setdefault(ZoteroCLI.date(i['data'].get('date', ""), i).year, []).append(i['data']['title'])
+        return dict(sorted(data.items()))
+    
     @ts.try_or_die(exc=ValueError, trace=False)
     def plot(self, chart, filters=None, **kw):
         """ Plot a chart given its slug. """
         if chart == "software-in-time":
-            data = {}
-            for i in self._filter(["title", "date"], ["itemType:computer program"] + (filters or [])):
-                y = ZoteroCLI.date(i['data']['date'], i).year
-                data.setdefault(y, [])
-                data[y].append(i['data']['title'])
-            for y, t in sorted(data.items(), key=lambda x: x[0]):
+            for y, t in self._software_in_time(filters).items():
                 print([f"{y}:", "####:"][y == 1900], ", ".join(t))
         else:
             self.logger.debug(f"Got chart name '{chart}' ; should be one of:\n- " + "\n- ".join(sorted(CHARTS)))
@@ -885,10 +904,9 @@ class ZoteroCLI:
     def date(date_str, data=None):
         if date_str == "":
             return datetime.strptime("1900-01-01", "%Y-%m-%d")
-        dt = ts.dateparse(date_str)
+        dt = _parse_date(date_str)
         if dt:
-            # Zotero's timestamps (e.g. dateAdded) are timezone-aware ; make them comparable with the other dates
-            return dt if dt.tzinfo is None else dt.astimezone(timezone.utc).replace(tzinfo=None)
+            return dt
         msg = f"Bad datetime format: {date_str}"
         if data:
             msg += f" ({data})" if ts.is_str(data) else f" for item titled '{ZoteroCLI.title(data)}'"
