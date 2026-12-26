@@ -2,8 +2,6 @@
 import warnings
 warnings.filterwarnings("ignore")
 
-import matplotlib.dates as mdates
-import matplotlib.pyplot as plt
 import operator
 import requests
 import xlsxwriter
@@ -800,6 +798,9 @@ class ZoteroCLI:
     @ts.try_or_die(exc=ValueError, trace=False)
     def mark(self, marker, filters=None, sort=None, desc=False, limit=None, **kw):
         """ Mark the selected items as read/unread. """
+        if not filters and limit is None:
+            raise ValueError("No item selected ; use a filter, a limit or a query (for marking the whole library, use the "
+                             "filter \"key:.\")")
         self._marks(marker, filters, sort, desc, limit)
     
     @ts.try_or_die(exc=ValueError, trace=False)

@@ -21,11 +21,14 @@ Dependencies are monitored by Dependabot and audited with [pip-audit](https://gi
 $ git clone https://github.com/dhondta/zotero-cli
 $ cd zotero-cli
 $ pip install -e .
-$ pip install flake8
+$ pip install flake8 pytest
 $ flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics
+$ pytest
 ```
 
-CI (`.github/workflows/publish-package.yml`) installs the package on Python 3.10 to 3.13 and runs this flake8 check.
+The tests run on a synthetic library, with a temporary home folder and without network access.
+
+CI (`.github/workflows/publish-package.yml`) installs the package on Python 3.10 to 3.13, then runs this flake8 check and the tests.
 
 ## Releasing
 

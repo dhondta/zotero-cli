@@ -97,6 +97,11 @@ def test_standalone_attachment(library):
     assert len(library(default_items() + [pdf])._items(fields)[1]) == 4
 
 
+def test_note_fields(library):
+    z = library(notes=[{'key': "NOTE0001", 'data': {'parentItem': "AAAA0001", 'note': "<p>What: a nice tool</p>"}}])
+    assert dict(z._items(["title", "what"])[1])['Alpha'] == "a nice tool"
+
+
 def test_num_annotations(library):
     z = library(attachments=[{'key': "PDFF0001", 'data': {'title': "a.pdf", 'parentItem': "AAAA0001"}}],
                 annotations=[{'key': "ANNO0001", 'data': {'parentItem': "PDFF0001"}}])

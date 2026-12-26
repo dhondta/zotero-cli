@@ -1,8 +1,8 @@
+beautifulsoup4
 chromadb
 gpt4all
 langchain>=0.0.225
 llama-cpp-python
-matplotlib
 pyzotero
 requests
 tinyscript>=1.31.3

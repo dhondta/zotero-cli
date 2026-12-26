@@ -112,7 +112,7 @@ def main():
     cmark.add_argument("marker", choices=[x for p in MARKERS for x in p[:2]], help="marker to be set",
                        note="possible values:\n - {}".format("\n - ".join(f"{p[0]}: {p[2]}" for p in MARKERS)))
     _set_args(cmark, "filter", "limit", "query", "sort")
-    cplot = sparsers.add_parser("plot", help="plot various information using Matplotlib", category="read")
+    cplot = sparsers.add_parser("plot", help="plot various information", category="read")
     cplot.add_argument("chart", choices=CHARTS, help="chart to be plotted")
     _set_args(cplot, "filter", "query")
     creset = sparsers.add_parser("reset", help="reset cached collections and items", category="manage")
@@ -156,4 +156,8 @@ def main():
             args.url_no_check = l = _domains(args.url_no_check)
             args.check_url |= len(l) > 0
         getattr(ZoteroCLI(**vars(args)), args.command, globals().get(args.command))(**vars(args))
+
+
+if __name__ == "__main__":
+    main()
 

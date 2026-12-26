@@ -77,11 +77,12 @@ def cli(tmp_path):
     creds = tmp_path / ".zotero" / "creds.txt"
     creds.write_text(f"{API_ID}:key")
 
-    def _cli(*args):
+    def _cli(*args, module=False):
         script = "import sys; sys.argv[0] = 'zotero-cli'; from zotero.__main__ import main; main()"
+        cmd = ["-m", "zotero"] if module else ["-c", script]
         # the third-party packages may be in the user's site-packages, which depend on HOME ; so, pass sys.path on
         env = dict(os.environ, HOME=str(tmp_path), PYTHONPATH=os.pathsep.join([str(SRC)] + [p for p in sys.path if p]))
-        return subprocess.run([sys.executable, "-c", script, *args], env=env, cwd=tmp_path, capture_output=True,
+        return subprocess.run([sys.executable, *cmd, *args], env=env, cwd=tmp_path, capture_output=True,
                               text=True, stdin=subprocess.DEVNULL, timeout=120)
     _cli.home = tmp_path
     return _cli

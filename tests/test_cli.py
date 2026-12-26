@@ -1,5 +1,7 @@
 # -*- coding: UTF-8 -*-
 """Tests of the command-line tool, for what depends on the parsing of its arguments."""
+import json
+
 from conftest import make_item, write_library
 
 
@@ -34,6 +36,20 @@ def test_reset(cli):
 def test_plot(cli):
     write_library(cli.home, [make_item("SOFT0001", "Tool", "2019", itemType="computerProgram"), make_item("PAPR0001")])
     assert check(cli("plot", "software-in-time")).split() == ["2019:", "Tool"]
+
+
+def test_mark_requires_a_selection(cli):
+    marks = cli.home / ".zotero" / "cache" / "123" / "marks.json"
+    r = cli("mark", "read")
+    assert r.returncode != 0 and "No item selected" in r.stderr and marks.read_text() == "{}"
+    check(cli("mark", "read", "-f", "title:alpha"))
+    assert json.loads(marks.read_text()) == {'read': ["AAAA0001"]}
+    check(cli("mark", "read", "-f", "key:."))
+    assert len(json.loads(marks.read_text())['read']) == 3
+
+
+def test_run_as_module(cli):
+    assert check(cli("count", module=True)).strip() == "3"
 
 
 def test_export_limit(cli):

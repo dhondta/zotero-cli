@@ -83,7 +83,7 @@ export.xlsx: Microsoft Excel 2007+
 
 ```
 
-> **Supported formats**: `csv`, `html`, `json`, `md` (Markdown), `rst` (RestructuredText), `xml`, `xslx`, `yaml`
+> **Supported formats**: `csv`, `html`, `json`, `md` (Markdown), `rst` (RestructuredText), `xml`, `xlsx`, `yaml`
 > Get help with `zotero-cli export --help`
 
 - Use a predefined query
@@ -112,6 +112,8 @@ Mark items:
 $ zotero-cli mark read --filter "title:a nice paper"
 $ zotero-cli mark unread --filter "title:a nice paper"
 ```
+
+> **Note**: a filter, a limit or a query is required ; for marking the whole library, use `--filter "key:."`.
 
 > **Markers**:
 > 

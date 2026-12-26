@@ -112,7 +112,7 @@ $ zotero-cli show title -f "collections:biblio" -f "date:-"
 Reference: [*Mark items*](usage.md#mark-items)
 
 ```sh
-$ zotero-cli mark --filter "key:QZR5QAIW"
-$ zotero-cli mark --query "top-10-most-relevants"
+$ zotero-cli mark read --filter "key:QZR5QAIW"
+$ zotero-cli mark read --query "top-10-most-relevants"
 ```
 
